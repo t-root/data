@@ -166,7 +166,26 @@
     $('cancelEntry').onclick=()=> $('editor').close();
     const readB64 = file => new Promise((res,rej)=>{const rd=new FileReader();rd.onload=()=>res(rd.result.split(',')[1]);rd.onerror=rej;rd.readAsDataURL(file);});
     async function queueLarge(path, file) { const n=Math.ceil(file.size/CHUNK), names=[]; for(let i=0;i<n;i++) { const p=`${path}.part${String(i+1).padStart(4,'0')}`; names.push(p); queueChange(p,await encBlob(file.slice(i*CHUNK,(i+1)*CHUNK)),false); } const cut=path.lastIndexOf('/'), dir=cut<0?'':path.slice(0,cut), base=path.slice(cut+1), pre=dir?dir+'/':''; if(dir) queueChange(pre+'.gitkeep',btoa(''),false); try { for(const e of await listDir(dir)) { const stale=e.name===base || (e.name.startsWith(base+'.part') && /^\.part\d{4}$/.test(e.name.slice(base.length))); if(stale && !names.includes(pre+e.name)) queueChange(pre+e.name,null,false); } } catch(e) { if(!/not found/i.test(e.message)) throw e; } }
-    async function queueFiles(items, base) { try { for(const [relative,file] of items) { const path=queuedPath((base?base+'/':'')+relative); status(`Encrypting ${relative}…`); if(file.size+OVERHEAD>MAX_FILE) await queueLarge(path,file); else queueChange(path,file.size?await encBlob(file):file,false); } } catch(e) { status(`Add file failed: ${e.message}`,'error'); } load(); }
+    // Lọc giống git thật: luôn bỏ mọi thư mục/file ".git"; đọc các .gitignore có trong bộ file được chọn và áp dụng theo từng cấp thư mục
+    // (quy tắc ở .gitignore sâu hơn / dòng sau thắng; hỗ trợ #, !, \, dấu / đầu-giữa-cuối, *, ?, **, [..]); thư mục cha đã bị bỏ thì file con không "!" lại được.
+    const reEsc = c => c.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&');
+    function globRe(g) { let re='', i=0; while(i<g.length) { const c=g[i];
+        if(c==='\\') { if(i+1<g.length) re+=reEsc(g[i+1]); i+=2; continue; }
+        if(c==='*') { if(g[i+1]==='*' && (i===0 || g[i-1]==='/') && (i+2===g.length || g[i+2]==='/')) { if(i+2===g.length) { re+='.*'; i+=2; } else { re+='(?:.*/)?'; i+=3; } continue; } re+='[^/]*'; i++; continue; }
+        if(c==='?') { re+='[^/]'; i++; continue; }
+        if(c==='[') { let j=i+1; if(g[j]==='!'||g[j]==='^') j++; if(g[j]===']') j++; while(j<g.length && g[j]!==']') j++; if(j<g.length) { let body=g.slice(i+1,j); if(body[0]==='!') body='^'+body.slice(1); re+='(?!/)['+body.replace(/\\(?!.)/g,'\\\\')+']'; i=j+1; continue; } }
+        re+=reEsc(c); i++; }
+      return re; }
+    function parseIgnore(text) { const rules=[]; for(let line of text.split(/\r?\n/)) { if(!line || line[0]==='#') continue; let end=line.length; while(end>0 && line[end-1]===' ' && line[end-2]!=='\\') end--; line=line.slice(0,end); let negate=false, dirOnly=false; if(line[0]==='!') { negate=true; line=line.slice(1); } if(line.endsWith('/') && !line.endsWith('\\/')) { dirOnly=true; line=line.replace(/\/+$/,''); } if(!line) continue; const anchored=line.includes('/'); line=line.replace(/^\/+/,''); try { rules.push({ re:new RegExp('^'+(anchored?'':'(?:.*/)?')+globRe(line)+'$'), negate, dirOnly }); } catch { /* dòng lỗi: git cũng bỏ qua */ } } return rules; }
+    async function gitignoreFilter(items) {
+      const noGit=items.filter(([p])=>!p.split('/').some(s=>s.toLowerCase()==='.git')), rulesByDir=new Map();
+      for(const [p,f] of noGit) { const cut=p.lastIndexOf('/'); if(p.slice(cut+1)==='.gitignore') rulesByDir.set(cut<0?'':p.slice(0,cut), parseIgnore(await f.text())); }
+      if(!rulesByDir.size) return noGit;
+      const matches=(path,isDir)=>{ let hit=false; const segs=path.split('/'); for(let k=0;k<segs.length;k++) { const dir=segs.slice(0,k).join('/'), rules=rulesByDir.get(dir); if(!rules) continue; const rel=segs.slice(k).join('/'); for(const r of rules) if((!r.dirOnly || isDir) && r.re.test(rel)) hit=!r.negate; } return hit; };
+      const dirCache=new Map(), dirIgnored=d=>{ if(!d) return false; if(!dirCache.has(d)) { const cut=d.lastIndexOf('/'); dirCache.set(d, dirIgnored(cut<0?'':d.slice(0,cut)) || matches(d,true)); } return dirCache.get(d); };
+      return noGit.filter(([p])=>{ const cut=p.lastIndexOf('/'); return !dirIgnored(cut<0?'':p.slice(0,cut)) && !matches(p,false); });
+    }
+    async function queueFiles(items, base) { let skipped=0; try { const kept=await gitignoreFilter(items); skipped=items.length-kept.length; items=kept; for(const [relative,file] of items) { const path=queuedPath((base?base+'/':'')+relative); status(`Encrypting ${relative}…`); if(file.size+OVERHEAD>MAX_FILE) await queueLarge(path,file); else queueChange(path,file.size?await encBlob(file):file,false); } } catch(e) { status(`Add file failed: ${e.message}`,'error'); return load(); } await load(); if(skipped) status(`${pending.size} changes pending save. Skipped ${skipped} files (.git / .gitignore).`); }
     $('upload').onchange=$('uploadDir').onchange=async e=>{ const items=[...e.target.files].map(f=>[f.webkitRelativePath||f.name,f]); e.target.value=''; await queueFiles(items,currentPath); };
     $('uploadButton').onclick=()=>{ if(!token) return status('No token, please reload the page.','error'); $('uploadChoice').showModal(); };
     $('pickFile').onclick=()=>{ $('uploadChoice').close(); $('upload').click(); };
